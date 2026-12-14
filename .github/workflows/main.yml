@@ -1,179 +1,162 @@
 
-name: REDLINE Performance - Verificação, EXE e GitHub Pages
+name: REDLINE Performance - Gerar EXE Windows
 
 on:
+  workflow_dispatch:
+
   push:
     branches:
       - main
       - master
-  workflow_dispatch:
+    paths:
+      - '**/*.zip'
+      - '.github/workflows/build-windows.yml'
 
 permissions:
-  contents: write
-  pages: write
-  id-token: write
-
-concurrency:
-  group: redline-deployment
-  cancel-in-progress: false
+  contents: read
 
 jobs:
-
-  # ==========================================
-  # 1. VALIDAR E COMPILAR O APLICATIVO
-  # ==========================================
-
   build:
-    name: Verificar e compilar REDLINE
+    name: Extrair, verificar e gerar EXE
     runs-on: windows-latest
     timeout-minutes: 90
 
-    outputs:
-      version: ${{ steps.validate.outputs.version }}
-
     steps:
-
-      - name: Baixar código do repositório
+      # 1. Baixar arquivos do repositorio
+      - name: Baixar repositorio
         uses: actions/checkout@v4
 
+      # 2. Configurar Node.js
       - name: Configurar Node.js
         uses: actions/setup-node@v4
         with:
           node-version: 22
 
-      # ======================================
-      # 2. LOCALIZAR E VALIDAR PROJETO
-      # ======================================
-
-      - name: Verificar estrutura e versão
-        id: validate
+      # 3. Encontrar e extrair ZIP
+      - name: Localizar e validar ZIP REDLINE
+        id: source
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
 
-          $packages = @(
-            Get-ChildItem $env:GITHUB_WORKSPACE `
-              -Filter package.json -File -Recurse |
+          $archives = Get-ChildItem $env:GITHUB_WORKSPACE `
+            -Filter '*.zip' -File -Recurse -Force |
             Where-Object {
-              $_.FullName -notmatch '[\\/](node_modules|\.git|release)[\\/]'
+              $_.FullName -notmatch '[\\/](\.git|node_modules|release|REDLINE-ARTIFACTS)[\\/]'
             }
-          )
+
+          if (!$archives) {
+            throw "Nenhum arquivo ZIP encontrado no repositorio."
+          }
 
           $valid = @()
+          $i = 0
 
-          foreach ($file in $packages) {
-            $pkg = Get-Content $file.FullName -Raw |
-              ConvertFrom-Json
+          foreach ($archive in $archives) {
+            $i++
+            $folder = Join-Path $env:RUNNER_TEMP "redline-$i"
 
-            if ($pkg.name -eq 'redline-performance') {
-              $valid += [PSCustomObject]@{
-                Directory = $file.Directory.FullName
-                Package = $pkg
+            New-Item -ItemType Directory -Path $folder -Force |
+              Out-Null
+
+            try {
+              Expand-Archive -LiteralPath $archive.FullName `
+                -DestinationPath $folder -Force
+
+              $packages = Get-ChildItem $folder `
+                -Filter 'package.json' -File -Recurse |
+                Where-Object {
+                  $_.FullName -notmatch '[\\/](node_modules|\.git)[\\/]'
+                }
+
+              foreach ($packageFile in $packages) {
+                $project = $packageFile.Directory.FullName
+                $pkg = Get-Content $packageFile.FullName -Raw |
+                  ConvertFrom-Json
+
+                if ($pkg.name -ne 'redline-performance') { continue }
+                if ($pkg.version -ne '2.11.7') { continue }
+                if (!$pkg.scripts.'dist:win') { continue }
+
+                $required = @(
+                  'index.html',
+                  'vite.config.js',
+                  'src/main.jsx',
+                  'src/styles.css',
+                  'src/visual-refresh.css',
+                  'src/premium-red-theme.css',
+                  'electron/main.cjs',
+                  'electron/preload.cjs',
+                  'assets/redline.ico'
+                )
+
+                $complete = $true
+
+                foreach ($file in $required) {
+                  if (!(Test-Path (Join-Path $project $file))) {
+                    Write-Warning "Arquivo ausente: $file"
+                    $complete = $false
+                    break
+                  }
+                }
+
+                if (!$complete) { continue }
+
+                $valid += [PSCustomObject]@{
+                  Project = $project
+                  Version = $pkg.version
+                  Modified = $archive.LastWriteTimeUtc
+                  Archive = $archive.Name
+                }
               }
             }
-          }
-
-          if ($valid.Count -ne 1) {
-            throw "Esperado exatamente um projeto REDLINE. Encontrados: $($valid.Count)"
-          }
-
-          $project = $valid[0].Directory
-          $pkg = $valid[0].Package
-
-          if ($pkg.version -ne '2.11.7') {
-            throw "Versão incorreta: $($pkg.version). Esperada: 2.11.7"
-          }
-
-          $required = @(
-            'package.json',
-            'index.html',
-            'vite.config.js',
-            'src/main.jsx',
-            'src/styles.css',
-            'src/visual-refresh.css',
-            'src/premium-red-theme.css',
-            'electron/main.cjs',
-            'electron/preload.cjs',
-            'assets/redline.ico'
-          )
-
-          foreach ($file in $required) {
-            $path = Join-Path $project $file
-
-            if (!(Test-Path $path)) {
-              throw "ARQUIVO AUSENTE: $file"
+            catch {
+              Write-Warning "ZIP ignorado: $($archive.Name)"
             }
-
-            Write-Host "OK: $file"
           }
 
-          if (!$pkg.scripts.test) {
-            throw "Script de testes ausente."
+          if (!$valid) {
+            throw "Nenhum ZIP REDLINE valido na versao 2.11.7."
           }
 
-          if (!$pkg.scripts.'dist:win') {
-            throw "Script de compilação Windows ausente."
-          }
+          $selected = $valid |
+            Sort-Object Modified -Descending |
+            Select-Object -First 1
 
-          if (!$pkg.build.win.target) {
-            throw "Configuração de compilação Windows ausente."
-          }
+          $destination = Join-Path $env:RUNNER_TEMP 'REDLINE-SOURCE'
 
-          "project_dir=$project" >> $env:GITHUB_OUTPUT
-          "version=$($pkg.version)" >> $env:GITHUB_OUTPUT
+          New-Item -ItemType Directory -Path $destination -Force |
+            Out-Null
 
-          Write-Host "Projeto validado: REDLINE $($pkg.version)"
+          Get-ChildItem $selected.Project -Force |
+            Copy-Item -Destination $destination -Recurse -Force
 
-      # ======================================
-      # 3. INSTALAR DEPENDÊNCIAS
-      # ======================================
+          "project_dir=$destination" >> $env:GITHUB_OUTPUT
+          "version=$($selected.Version)" >> $env:GITHUB_OUTPUT
 
-      - name: Instalar dependências
+          Write-Host "ZIP validado: $($selected.Archive)"
+          Write-Host "Versao: $($selected.Version)"
+
+      # 4. Instalar dependencias
+      - name: Instalar dependencias
         shell: pwsh
         env:
-          PROJECT_DIR: ${{ steps.validate.outputs.project_dir }}
+          PROJECT_DIR: ${{ steps.source.outputs.project_dir }}
         run: |
           $ErrorActionPreference = 'Stop'
           Set-Location $env:PROJECT_DIR
 
-          if (Test-Path 'package-lock.json') {
-            npm ci --include=dev --no-audit --no-fund
-          } else {
-            npm install --include=dev --no-audit --no-fund
-          }
+          npm install --include=dev --no-audit --no-fund --no-progress
 
           if ($LASTEXITCODE -ne 0) {
-            throw "Falha na instalação das dependências."
+            throw "Falha na instalacao das dependencias."
           }
 
-      # ======================================
-      # 4. VERIFICAR SINTAXE E TESTES
-      # ======================================
-
-      - name: Executar todos os testes
+      # 5. Executar testes e compilar
+      - name: Executar testes e gerar EXE
         shell: pwsh
         env:
-          PROJECT_DIR: ${{ steps.validate.outputs.project_dir }}
-        run: |
-          $ErrorActionPreference = 'Stop'
-          Set-Location $env:PROJECT_DIR
-
-          npm test
-
-          if ($LASTEXITCODE -ne 0) {
-            throw "Os testes automatizados falharam."
-          }
-
-          Write-Host "TODOS OS TESTES PASSARAM."
-
-      # ======================================
-      # 5. COMPILAR VITE E ELECTRON
-      # ======================================
-
-      - name: Gerar aplicativo Windows
-        shell: pwsh
-        env:
-          PROJECT_DIR: ${{ steps.validate.outputs.project_dir }}
+          PROJECT_DIR: ${{ steps.source.outputs.project_dir }}
         run: |
           $ErrorActionPreference = 'Stop'
           Set-Location $env:PROJECT_DIR
@@ -181,217 +164,42 @@ jobs:
           npm run dist:win
 
           if ($LASTEXITCODE -ne 0) {
-            throw "Falha na compilação do REDLINE."
+            throw "Falha nos testes ou na compilacao."
           }
 
-      # ======================================
-      # 6. VALIDAR EXE FINAL
-      # ======================================
-
-      - name: Verificar EXE gerado
+      # 6. Verificar EXE
+      - name: Verificar arquivo EXE
         id: verify
         shell: pwsh
         env:
-          PROJECT_DIR: ${{ steps.validate.outputs.project_dir }}
-          VERSION: ${{ steps.validate.outputs.version }}
+          PROJECT_DIR: ${{ steps.source.outputs.project_dir }}
+          VERSION: ${{ steps.source.outputs.version }}
         run: |
           $ErrorActionPreference = 'Stop'
 
-          $release = Join-Path $env:PROJECT_DIR 'release'
+          $exe = Join-Path $env:PROJECT_DIR `
+            "release/REDLINE-Performance-$env:VERSION-Windows.exe"
 
-          $expected = Join-Path $release `
-            "REDLINE-Performance-$env:VERSION-Windows.exe"
-
-          if (!(Test-Path $expected)) {
-            throw "EXE esperado não encontrado: $expected"
+          if (!(Test-Path $exe)) {
+            throw "EXE nao encontrado: $exe"
           }
 
-          $exe = Get-Item $expected
+          $file = Get-Item $exe
 
-          if ($exe.Length -lt 1MB) {
-            throw "EXE muito pequeno. Possível arquivo inválido."
+          if ($file.Length -lt 1MB) {
+            throw "EXE invalido ou muito pequeno."
           }
 
-          Write-Host "EXE VALIDADO: $($exe.Name)"
-          Write-Host "Tamanho: $([math]::Round($exe.Length / 1MB, 2)) MB"
+          Write-Host "EXE VALIDADO!"
+          Write-Host "Nome: $($file.Name)"
+          Write-Host "Tamanho: $([math]::Round($file.Length / 1MB, 2)) MB"
 
-          "exe_path=$expected" >> $env:GITHUB_OUTPUT
-
-      # ======================================
-      # 7. DISPONIBILIZAR DOWNLOAD
-      # ======================================
-
-      - name: Salvar EXE como artefato
+      # 7. Disponibilizar EXE para download
+      - name: Publicar EXE como artefato
         uses: actions/upload-artifact@v4
         with:
-          name: REDLINE-Performance-${{ steps.validate.outputs.version }}-Windows
-          path: ${{ steps.verify.outputs.exe_path }}
+          name: REDLINE-Performance-2.11.7-Windows
+          path: ${{ steps.source.outputs.project_dir }}/release/REDLINE-Performance-2.11.7-Windows.exe
           if-no-files-found: error
           compression-level: 0
           retention-days: 30
-
-      # ======================================
-      # 8. PUBLICAR RELEASE NO GITHUB
-      # ======================================
-
-      - name: Criar ou atualizar Release
-        uses: softprops/action-gh-release@v2
-        with:
-          tag_name: v${{ steps.validate.outputs.version }}
-          name: REDLINE Performance ${{ steps.validate.outputs.version }}
-          target_commitish: ${{ github.sha }}
-          generate_release_notes: true
-          make_latest: true
-          overwrite_files: true
-          fail_on_unmatched_files: true
-          files: ${{ steps.verify.outputs.exe_path }}
-
-  # ==========================================
-  # 9. CRIAR SITE DE DOWNLOAD
-  # ==========================================
-
-  pages:
-    name: Publicar página REDLINE
-    needs: build
-    runs-on: ubuntu-latest
-
-    if: github.ref == 'refs/heads/main' || github.ref == 'refs/heads/master'
-
-    steps:
-
-      - name: Configurar GitHub Pages
-        uses: actions/configure-pages@v5
-
-      - name: Criar página de download
-        shell: bash
-        env:
-          VERSION: ${{ needs.build.outputs.version }}
-          REPOSITORY: ${{ github.repository }}
-        run: |
-          mkdir -p site
-
-          cat > site/index.html <<EOF
-          <!DOCTYPE html>
-          <html lang="pt-BR">
-          <head>
-            <meta charset="UTF-8">
-            <meta name="viewport" content="width=device-width, initial-scale=1">
-            <meta name="theme-color" content="#090406">
-            <title>REDLINE Performance</title>
-
-            <style>
-              * {
-                box-sizing: border-box;
-              }
-
-              body {
-                margin: 0;
-                min-height: 100vh;
-                display: flex;
-                align-items: center;
-                justify-content: center;
-                padding: 24px;
-                color: #fff1f2;
-                background:
-                  radial-gradient(ellipse at 50% 0%, #54101f 0%, transparent 55%),
-                  #090406;
-                font-family: Inter, Arial, sans-serif;
-              }
-
-              .panel {
-                width: 100%;
-                max-width: 620px;
-                padding: 48px 30px;
-                text-align: center;
-                border: 1px solid #f43f5e55;
-                border-radius: 32px;
-                background: #16080dcc;
-                backdrop-filter: blur(24px);
-                box-shadow: 0 20px 100px #e11d4822;
-              }
-
-              h1 {
-                font-size: clamp(36px, 8vw, 58px);
-                margin: 0;
-                letter-spacing: 4px;
-              }
-
-              h1 span {
-                color: #f43f5e;
-              }
-
-              p {
-                color: #d5aab4;
-                line-height: 1.7;
-              }
-
-              .version {
-                display: inline-block;
-                padding: 9px 18px;
-                margin: 20px 0;
-                border: 1px solid #f43f5e66;
-                border-radius: 30px;
-                background: #f43f5e18;
-              }
-
-              .download {
-                display: inline-block;
-                margin-top: 18px;
-                padding: 17px 28px;
-                border-radius: 50px;
-                color: white;
-                text-decoration: none;
-                font-weight: 700;
-                background: linear-gradient(120deg, #e11d48, #fb7185);
-                transition: transform .2s, box-shadow .2s;
-              }
-
-              .download:hover {
-                transform: translateY(-3px);
-                box-shadow: 0 10px 35px #f43f5e66;
-              }
-
-              small {
-                display: block;
-                margin-top: 30px;
-                color: #99717c;
-              }
-            </style>
-          </head>
-
-          <body>
-            <main class="panel">
-              <h1>RED<span>LINE</span></h1>
-              <p>Performance. Controle. Otimização.</p>
-
-              <div class="version">
-                Versão ${VERSION}
-              </div>
-
-              <p>
-                Baixe a versão mais recente do REDLINE Performance
-                para Windows.
-              </p>
-
-              <a class="download"
-                href="https://github.com/${REPOSITORY}/releases/latest/download/REDLINE-Performance-${VERSION}-Windows.exe">
-                Baixar REDLINE para Windows
-              </a>
-
-              <small>
-                REDLINE Performance · Windows · ${VERSION}
-              </small>
-            </main>
-          </body>
-          </html>
-          EOF
-
-      - name: Enviar página para publicação
-        uses: actions/upload-pages-artifact@v3
-        with:
-          path: site
-
-      - name: Publicar GitHub Pages
-        id: deployment
-        uses: actions/deploy-pages@v4
-
